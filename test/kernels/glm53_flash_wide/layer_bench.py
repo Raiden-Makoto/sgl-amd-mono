@@ -11,7 +11,12 @@ torch and the KDA task alone:
     ids, w  top-8 of sigmoid(x_f @ W_r^T) + bias (torch, the launch's x_f): the picked
             set (near-ties excused), weights; every rank the same bits
 
-    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--no-body --stop agate|route] [--time]
+    experts (``--moe``) aiter's routed experts on the launch's routing, from the launch's
+            sort against aiter's own (``moe_ab.py``); ``--moe-sort-rows`` is the largest
+            step aiter sorts at BM = 16, where the launch's sort must run: 32 rows with
+            aiter's own rows, 192 with SGLang's tuned rows (sgl-project/sglang#57120)
+
+    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--no-body --stop agate|route] [--moe [--moe-sort-rows 32]] [--time]
 """
 
 import argparse
@@ -24,9 +29,6 @@ import torch.distributed as dist
 os.environ.setdefault("SGLANG_USE_AITER", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kimi_k31"))
-
-from tile_bench import bench  # noqa: E402
 
 from sgl_amd_mono.common.peer import PeerBuffer  # noqa: E402
 from sgl_amd_mono.glm53_flash.gfx950.config import (  # noqa: E402
@@ -86,6 +88,31 @@ def mhc_post_ref(x, residual, post, comb):
 def rel(a, b):
     a, b = a.float(), b.float()
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+def bench(fn, ws, iters=48):
+    """us a call of ``fn`` over ``ws``, replayed in a HIP graph."""
+    for w in ws[:3]:
+        fn(w)
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        for w in ws:
+            fn(w)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        for i in range(iters):
+            fn(ws[i % len(ws)])
+    g.replay()
+    torch.cuda.synchronize()
+    st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    st.record()
+    for _ in range(5):
+        g.replay()
+    en.record()
+    torch.cuda.synchronize()
+    return st.elapsed_time(en) / (5 * iters) * 1000
 
 
 def gather(t):
@@ -363,6 +390,24 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
                 )
         errs["pad_bad"] = pad_bad
         errs["sort_bad"] = bad
+    if a.moe and a.stop == "route":
+        import moe_ab
+
+        errs.update(
+            moe_ab.check(
+                go,
+                x_a if a.no_body else x_f,
+                ids,
+                wts,
+                sbuf,
+                sly,
+                moe_out,
+                m,
+                tt,
+                a.time,
+                a.moe_sort_rows,
+            )
+        )
     # repeated launches: the epoch hand-offs, across ranks
     for _ in range(a.launches):
         go()
@@ -403,6 +448,9 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         "sort_bad": 0,
         "ring_bad": 0,
         "pad_bad": 0,
+        "moe_bad": 0,
+        "moe_pad": 0,
+        "moe_nonfinite": 0,
     }
     return all(errs[k] <= v for k, v in tol.items() if k in errs)
 
@@ -480,6 +528,17 @@ def main():
     ap.add_argument("--launches", type=int, default=10)
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--t1", action="store_true")
+    ap.add_argument(
+        "--moe",
+        action="store_true",
+        help="aiter's routed experts on the launch's sort (stop route)",
+    )
+    ap.add_argument(
+        "--moe-sort-rows",
+        type=int,
+        default=32,
+        help="the largest step whose experts must run on the launch's sort",
+    )
     ap.add_argument(
         "--no-body",
         action="store_true",

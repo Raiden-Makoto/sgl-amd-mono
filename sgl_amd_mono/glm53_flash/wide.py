@@ -77,6 +77,22 @@ def _say(msg):
         print(f"[glm53 wide] {msg}", flush=True)
 
 
+def _run(v, *args):
+    """Run a build's launch. A call of the ``@flyc.jit`` function traces the launch
+    again before it finds its code (about a second for a layer launch), so the first
+    call takes a ``CompiledFunction`` from ``flyc.compile`` (one more trace, which
+    finds the code ``_ensure`` compiled, and the launch itself) and later calls use
+    it. FlyDSL 0.5.0 gives a ``CompiledFunction`` only from a call it also launches:
+    under ``COMPILE_ONLY`` ``flyc.compile`` returns None."""
+    compiled = v.get("compiled")
+    if compiled is None:
+        import flydsl.compiler as flyc
+
+        v["compiled"] = flyc.compile(v["launch"], *args)
+    else:
+        compiled(*args)
+
+
 def is_covered(layer) -> bool:
     """A KDA layer with the routed MoE: the wide launch's layer."""
     from sglang.srt.models.glm5_next import Glm5NextMoE
@@ -241,6 +257,8 @@ class Wide:
         self.kda_ready = False
         # whether aiter wrote the launch's buffer, set by the first experts call
         self.moe_out = None
+        # rows of a step -> whether its experts ran on the launch's sort (logged once)
+        self.moe_sorts = {}
         runs, cur = [], []
         for i in range(bb.start_layer, bb.end_layer):
             if i in self.layers or i in self.dsa:
@@ -311,7 +329,8 @@ class Wide:
         for kind, t1 in self._kinds():
             launch = self._build(b, kind, t1)
             # compiled before the handshake, so no rank's first launch waits out a
-            # slower rank's compile
+            # slower rank's compile: the first launch (_run) only traces again and
+            # loads this code
             compile_only(launch)
             pl = launch.plan
             pb = PeerBuffer(pl["peer_bytes"], self.group, self.rank, TP, dev)
@@ -511,7 +530,8 @@ class Wide:
             v["epoch"],
             v["scratch"],
         )
-        v["launch"](
+        _run(
+            v,
             *[t.data_ptr() for t in ptrs],
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -519,7 +539,7 @@ class Wide:
             bufs["sbuf"].data_ptr(),
             cur["moe"].data_ptr(),
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _seam(self, bufs, kind, t1, mhc4, out4, r_in, prev, ly, cur, m):
@@ -549,7 +569,8 @@ class Wide:
             + [p(v["epoch"]), p(v["scratch"])]
         )
         assert len(ptrs) == 48, len(ptrs)
-        v["launch"](
+        _run(
+            v,
             *ptrs,
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -557,7 +578,7 @@ class Wide:
             bufs["sbuf"].data_ptr() if route else 0,
             p(cur["moe"]) if route else 0,
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _attention(self, dl, positions, x, fb, zero_allocator):
@@ -593,25 +614,28 @@ class Wide:
         """SGLang's routed experts (the fused shared expert at slot 8) on the
         launch's FFN input and (ids, weights): this rank's partial -> cur["moe"], which
         aiter writes directly (published by ``set_moe_output``), from the launch's sort
-        and zeroing (``register_presorted_moe``): only the two GEMMs run. An aiter
-        runner that does not take it zeroes its own output and the partial is copied in."""
+        and zeroing: only the two GEMMs run. The sort goes to aiter's aux-sort kernels
+        through ``register_presorted_moe`` and to a pipeline that sorts on the host (the
+        CK block-FP8 kernels) through ``presort.injected``. An aiter runner that takes
+        neither sorts and zeroes its own output, and the partial is copied in."""
         from aiter.presorted_moe import register_presorted_moe
         from sglang.srt.layers.moe.topk import build_precomputed_topk_output
         from sglang.srt.layers.zero_copy_context import set_moe_output
 
+        from sgl_amd_mono.glm53_flash import presort
         from sgl_amd_mono.glm53_flash.gfx950.config import N_EXPERTS
         from sgl_amd_mono.glm53_flash.gfx950.wide import sort
 
         moe = ly.moe
         out = cur["moe"][:rows]
-        topk = build_precomputed_topk_output(
-            cur["wts"][:rows], cur["ids"][:rows], moe.topk.topk_config, ly.i
-        )
+        ids, wts = cur["ids"][:rows], cur["wts"][:rows]
+        topk = build_precomputed_topk_output(wts, ids, moe.topk.topk_config, ly.i)
+        views = sort.views(bufs["sbuf"], bufs["sly"], rows)
         register_presorted_moe(
             dict(
-                sort.views(bufs["sbuf"], bufs["sly"], rows),
-                topk_ids_ptr=cur["ids"].data_ptr(),
-                topk_weights_ptr=cur["wts"].data_ptr(),
+                views,
+                topk_ids_ptr=ids.data_ptr(),
+                topk_weights_ptr=wts.data_ptr(),
                 M=rows,
                 block_m=sort.BM,
                 num_experts=N_EXPERTS + 1,
@@ -620,12 +644,18 @@ class Wide:
                 moe_buf_ptr=out.data_ptr(),
             )
         )
-        with set_moe_output(out):
-            y = moe.experts(cur["x_f"][:rows], topk)
+        with presort.injected(views, ids, wts, out, N_EXPERTS + 1) as inj:
+            with set_moe_output(out):
+                y = moe.experts(cur["x_f"][:rows], topk)
         direct = y.data_ptr() == out.data_ptr()
         if self.moe_out is None:
             self.moe_out = direct
             _say(f"experts {'write the launch buffer' if direct else 'output copied'}")
+        if rows not in self.moe_sorts:
+            self.moe_sorts[rows] = inj["used"]
+            block = "/".join(str(b) for b, _ in inj["sorts"]) or "no host sort"
+            whose = "the launch's sort" if inj["used"] else "aiter's own sort"
+            _say(f"experts at {rows} rows: {whose} (aiter's block size {block})")
         if not direct:
             out.copy_(y)
 

@@ -280,10 +280,32 @@ def _state_dtypes():
 
 def _replayssm_spec() -> bool:
     """Whether this server's MTP verifies on SGLang's ReplaySSM ring, which the wide
-    launch serves and the narrow launches exclude."""
+    launch serves and the narrow launches exclude: from the arguments being resolved
+    while SGLang sizes the decode graphs, from the published ones after."""
     from sglang.srt.runtime_context import get_exec
 
+    from sgl_amd_mono import resolving_config
+
+    cfg = resolving_config()
+    if cfg is not None:
+        return bool(cfg.enable_linear_replayssm_spec)
     return bool(get_exec().mamba.enable_linear_replayssm_spec)
+
+
+class _FlashMonoSpec(MonoSpec, frozen=True):
+    """The widths of the launches this server runs. The wide launch's rows count
+    only on a server with ``--enable-linear-replayssm-spec``: SGLang sizes its decode
+    graphs past 16 rows by the widths, and a server on the narrow launches keeps the
+    sizes it had."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        every = super().widths(isa)
+        try:
+            if _replayssm_spec():
+                return every
+        except ValueError:  # no server: the limits as declared
+            return every
+        return tuple(w for w in every if w <= wide.NARROW)
 
 
 # The narrow launches' server args (the wide launch does not need them)
@@ -1030,7 +1052,7 @@ def _build(model, hf_config, ctx) -> _Built:
     return _Built(model, layers, runtimes, heads, tp, device, verify, context_len - 1)
 
 
-SPEC = MonoSpec(
+SPEC = _FlashMonoSpec(
     name="glm53_flash_hip",
     devices={
         "gfx950": DeviceLimits(

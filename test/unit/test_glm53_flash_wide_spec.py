@@ -99,6 +99,88 @@ def test_config_reasons_name_another_model_and_a_missing_flydsl(monkeypatch):
     assert "hidden_size = 4096" in joined and "needs FlyDSL" in joined, joined
 
 
+def test_the_state_dtype_is_the_pools_not_the_checkpoints(monkeypatch):
+    """As the narrow launches: SGLang allocates the pool with
+    ``mamba2_state_dtype(None)``, so a ``mamba_ssm_dtype`` in the checkpoint's config
+    neither refuses the server nor picks the wide build's state dtype."""
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.runtime_context as runtime_context
+
+    def dtypes(config):
+        temporal = torch.bfloat16 if config is None else torch.float16
+        return SimpleNamespace(temporal=temporal, conv=torch.bfloat16)
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", dtypes)
+    _flydsl(monkeypatch, True)
+    assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
+
+    built = {}
+
+    class _Wide:
+        def __init__(self, model, rank, group, device, L, state_bf16, copies, s):
+            built["state_bf16"] = state_bf16
+
+        def warmup(self):
+            pass
+
+    monkeypatch.setattr(ws.wide, "Wide", _Wide)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)),
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_num_draft_tokens=6),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_device", lambda: SimpleNamespace(watchdog_timeout=300)
+    )
+    monkeypatch.setattr(ws.torch.cuda, "empty_cache", lambda: None)
+    layer0 = SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.zeros(1)))
+    model = SimpleNamespace(model=SimpleNamespace(layers=[layer0]))
+    ws.build(model, FLASH, SimpleNamespace(deadline_s=10.0, copies={}))
+    assert built == {"state_bf16": True}
+
+
+def _resolving(monkeypatch, on):
+    """Inside SGLang's handle_monokernel: the arguments being resolved."""
+    cfg = SimpleNamespace(enable_linear_replayssm_spec=on)
+    monkeypatch.setattr(sgl_amd_mono, "resolving_config", lambda: cfg)
+
+
+@pytest.mark.parametrize("resolving", [True, False])
+def test_a_server_on_the_narrow_launches_keeps_its_graph_sizes(monkeypatch, resolving):
+    """The wide launch's rows count only with --enable-linear-replayssm-spec, while
+    SGLang sizes the decode graphs (the arguments being resolved) and at build (the
+    published ones): without it the widths, and so the capture sizes past 16 rows,
+    are the narrow launches' own."""
+    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
+
+    L = wide.SUPPORTED_L[0]
+    every = flash.ROWS + wide.widths(L)
+    for on, want in ((False, flash.ROWS), (True, every)):
+        if resolving:
+            _resolving(monkeypatch, on)
+        else:
+            _replayssm_spec(monkeypatch, on)
+        assert flash.SPEC.widths("gfx950") == want
+
+    # decode at one row a request and MTP3 verify at 4: SGLang's sizes past the
+    # narrow rows stay as it listed them
+    if resolving:
+        _resolving(monkeypatch, False)
+    else:
+        _replayssm_spec(monkeypatch, False)
+    sizes = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64]
+    for tokens, narrow in ((1, list(range(1, 17))), (4, [1, 2, 3, 4])):
+        got = covered_capture_sizes(
+            widths=flash.SPEC.widths("gfx950"), tokens_per_request=tokens, sizes=sizes
+        )
+        assert got == narrow + [b for b in sizes if b > narrow[-1]]
+
+
 def _replayssm_spec(monkeypatch, on):
     import sglang.srt.runtime_context as runtime_context
 

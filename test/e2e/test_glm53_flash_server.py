@@ -70,14 +70,14 @@ def _launch(extra_env=None, extra_args=(), log=None):
     )
 
 
-def _gsm8k(threads=12):
-    """GSM8K, 200 questions ``threads`` at a time, thinking on."""
+def _gsm8k(threads=12, examples=200):
+    """GSM8K, ``examples`` questions ``threads`` at a time, thinking on."""
     return run_sgl_eval(
         SimpleNamespace(
             base_url=DEFAULT_URL_FOR_TEST,
             model=MODEL,
             eval_name="gsm8k",
-            num_examples=200,
+            num_examples=examples,
             num_threads=threads,
             max_tokens=32768,
             temperature=1.0,
@@ -261,8 +261,9 @@ class TestMonokernelBf16State(CustomTestCase):
 class TestMonokernelWide(CustomTestCase):
     # --enable-linear-replayssm-spec: the wide launch replaces the narrow ones
     def test_gsm8k_and_accept_length_on_the_wide_launch(self):
-        # 8 requests at a time: verify steps of 3 to 8 requests (18 to 48 rows) run
-        # the wide launch. A verify row that reads the wrong ReplaySSM ring entry or
+        # Every question, 8 requests at a time: verify steps of 3 to 8 requests (18 to
+        # 48 rows) run the wide launch, over enough decode log lines for the accept
+        # length. A verify row that reads the wrong ReplaySSM ring entry or
         # keys of its draft chain lowers the accept length before the score
         with (
             tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
@@ -273,7 +274,7 @@ class TestMonokernelWide(CustomTestCase):
                 log=(out, err),
             )
             try:
-                metrics = _gsm8k(threads=8)
+                metrics = _gsm8k(threads=8, examples=1319)
             finally:
                 terminate_and_kill_process_tree(process)
             err.seek(0)

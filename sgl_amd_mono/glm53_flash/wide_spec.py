@@ -22,18 +22,16 @@ SGLANG_READS = {
         "speculative_num_draft_tokens",
         "watchdog_timeout",
     ),
-    "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/runtime_context.py": ("get_device", "get_parallel", "get_spec"),
 }
 
 
 def config_disable_reasons(cfg, hf_config) -> list[str]:
-    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+    # the pool's dtypes, as the narrow launches read them (never the checkpoint's)
+    from sgl_amd_mono.glm53_flash.spec import _state_dtypes
 
-    reasons = checkpoint_reasons(hf_config) + state_reasons(
-        mamba2_state_dtype(hf_config)
-    )
+    reasons = checkpoint_reasons(hf_config) + state_reasons(_state_dtypes())
     # the target's verify steps of the NextN draft (NEXTN resolves to EAGLE)
     if cfg.speculative_algorithm != "EAGLE":
         reasons.append(
@@ -122,15 +120,15 @@ class _Built:
 
 
 def build(model, hf_config, ctx):
-    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
     from sglang.srt.runtime_context import get_device, get_parallel, get_spec
 
     from sgl_amd_mono.common import guard
+    from sgl_amd_mono.glm53_flash.spec import _state_dtypes
 
     p = get_parallel()
     L = int(get_spec().speculative_num_draft_tokens)
     device = model.model.layers[0].input_layernorm.weight.device
-    state_bf16 = mamba2_state_dtype(hf_config).temporal == torch.bfloat16
+    state_bf16 = _state_dtypes().temporal == torch.bfloat16
     # a launch may be a step's first, whose peers enter late: up to half the
     # watchdog, as the narrow ones' first launch
     deadline_s = min(

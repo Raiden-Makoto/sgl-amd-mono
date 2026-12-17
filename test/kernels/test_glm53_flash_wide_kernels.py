@@ -3,9 +3,9 @@
 the request counts of the smallest, a middle and the largest MoE order, at TP4: each
 launch the server builds (a KDA layer's, on its own and after a run's first layer
 (``--t1``: the previous MoE's all-reduce and mHC write-back); a DSA layer's seams
-before and after its attention) and a chain of launches eager and replayed in a HIP
-graph. Each script prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each
-compares)."""
+before and after its attention), aiter's routed experts on the launch's sort against
+aiter's own, and a chain of launches eager and replayed in a HIP graph. Each script
+prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each compares)."""
 
 import subprocess
 import sys
@@ -19,6 +19,16 @@ from sgl_amd_mono.glm53_flash import wide
 
 DIR = Path(__file__).with_name("glm53_flash_wide")
 REQS = ",".join(str(r) for r in (min(wide.REQ_BUCKETS), 16, max(wide.REQ_BUCKETS)))
+
+
+def _moe_sort_rows() -> int:
+    """The largest step whose experts aiter sorts at BM = 16, so on the launch's sort:
+    32 rows by aiter's own rows; every width with SGLang's in-tree rows for the
+    clamped block-FP8 experts (sgl-project/sglang#57120)."""
+    from sglang.srt.utils import aiter_tuned_tables
+
+    tuned = hasattr(aiter_tuned_tables, "FMOE_SWIGLU_LIMIT")
+    return max(wide.REQ_BUCKETS) * wide.SUPPORTED_L[0] if tuned else 32
 
 
 def _gfx950_gpus() -> int:
@@ -53,6 +63,21 @@ class TestMonoGlm53FlashWideKernels(CustomTestCase):
 
     def test_layer_launch_after_a_runs_first_layer(self):
         self._run("layer_bench.py", "--reqs", REQS, "--t1", tp=wide.TP)
+
+    def test_experts_on_the_launch_sort(self):
+        # each size's experts must run on the launch's sort up to these rows and on
+        # aiter's past them; the row error bound and its negative control hold where
+        # the launch's sort runs
+        self._run(
+            "layer_bench.py",
+            "--reqs",
+            REQS,
+            "--t1",
+            "--moe",
+            "--moe-sort-rows",
+            str(_moe_sort_rows()),
+            tp=wide.TP,
+        )
 
     def test_chain_eager_and_replayed(self):
         self._run("chain_bench.py", "--reqs", REQS, tp=wide.TP)
